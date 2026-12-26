@@ -3,6 +3,7 @@
 namespace search {
 
 TUNABLE(kSeeNoisyHistoryDiv, 86, 32, 250, false);
+TUNABLE(kBadNoisyVictimDiv, 20, 8, 40, false);
 
 TUNABLE(kPawnScore, 104, 50, 150, false);
 TUNABLE(kKnightScore, 299, 200, 400, false);
@@ -72,7 +73,7 @@ Move MovePicker::Next() {
   if (stage_ == Stage::kGoodNoisys) {
     while (moves_idx_ < noisys_.Size()) {
       const auto move = SelectionSort(noisys_, moves_idx_);
-      const auto score = noisys_[moves_idx_].score;
+      auto score = noisys_[moves_idx_].score;
       const auto history_score = history_.GetCaptureMoveScore(state, move);
 
       moves_idx_++;
@@ -83,7 +84,12 @@ Move MovePicker::Next() {
         return move;
       }
 
-      bad_noisys_.Push({move, score});
+      if (move.GetType() != MoveType::kPromotion) {
+        const int victim_value = score - history_score;
+        score = victim_value / kBadNoisyVictimDiv + history_score;
+      }
+
+      quiets_and_bad_noisys_.Push({move, score});
     }
 
     if (type_ == MovePickerType::kQuiescence && !state.InCheck() &&
@@ -121,35 +127,26 @@ Move MovePicker::Next() {
   }
 
   if (stage_ == Stage::kGenerateQuiets) {
-    stage_ = Stage::kQuiets;
+    stage_ = Stage::kQuietsAndBadNoisys;
     moves_idx_ = 0;
-    GenerateAndScoreMoves<MoveGenType::kQuiet>(quiets_);
+    GenerateAndScoreMoves<MoveGenType::kQuiet>(quiets_and_bad_noisys_);
   }
 
-  if (stage_ == Stage::kQuiets) {
-    if (moves_idx_ < quiets_.Size()) {
-      return SelectionSort(quiets_, moves_idx_++);
-    }
-
-    stage_ = Stage::kBadNoisys;
-    moves_idx_ = 0;
-  }
-
-  if (stage_ == Stage::kBadNoisys) {
-    if (moves_idx_ < bad_noisys_.Size()) {
-      // The bad noisys are already sorted when we split them off in the good
-      // noisys stage
-      return bad_noisys_[moves_idx_++].move;
-    }
+  if (stage_ == Stage::kQuietsAndBadNoisys) {
+    if (moves_idx_ < quiets_and_bad_noisys_.Size())
+      return SelectionSort(quiets_and_bad_noisys_, moves_idx_++);
   }
 
   return Move::NullMove();
 }
 
 void MovePicker::SkipQuiets() {
-  if (stage_ == Stage::kQuiets) {
-    stage_ = Stage::kBadNoisys;
-    moves_idx_ = 0;
+  if (stage_ != Stage::kQuietsAndBadNoisys) return;
+
+  const auto &state = board_.GetState();
+  for (int i = quiets_and_bad_noisys_.Size() - 1; i >= moves_idx_; i--) {
+    if (!quiets_and_bad_noisys_[i].move.IsNoisy(state))
+      quiets_and_bad_noisys_.Erase(i);
   }
 }
 
@@ -208,7 +205,6 @@ int MovePicker::ScoreMove(Move &move) {
   auto &state = board_.GetState();
 
   // Winning/neutral captures are searched next
-  // Losing captures are searched last
   if (move.IsCapture(state)) {
     const auto victim =
         move.IsEnPassant(state) ? PieceType::kPawn : state.GetPieceType(to);
